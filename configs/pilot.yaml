@@ -1,0 +1,81 @@
+data:
+  # Symlink (datasets/cholect50 -> /nfs/data8/jingpei/.../cholect50). The link
+  # resolves on the cluster nodes; recreate it with:
+  #   ln -sfn /nfs/data8/jingpei/vitagent/SurgAgentGym/data/cholect50 datasets/cholect50
+  root: "datasets/cholect50"
+  labels_dir: "labels"            # per-video JSON annotations (VIDxx.json)
+  frame_dir: "videos"             # per-video frame folders (VIDxx/000000.png ...)
+  frame_ext: "png"                # frame file extension
+  fps: 1                          # frames are pre-sampled at 1 fps on this server
+  sample_rate: 1                  # no further subsampling (frames already at 1 fps)
+  context_len: 10                 # L: observed context window length (in sampled frames)
+  horizons_sec: [5, 10, 30]       # prediction horizons in seconds
+  # Video IDs are integers; "VID{:02d}" renders VID01 .. VID111 correctly.
+  # Official split: 45 train / 5 test (non-contiguous IDs). We hold out the last
+  # 5 official-train videos as val -> 40 train / 5 val / 5 test.
+  splits:
+    train: [1, 2, 4, 5, 6, 8, 10, 12, 13, 14, 15, 18, 22, 23, 25, 26, 27, 29,
+            31, 32, 35, 36, 40, 42, 43, 47, 48, 49, 50, 51, 52, 56, 57, 60,
+            62, 65, 66, 68, 70, 73]
+    val:   [74, 75, 78, 79, 80]
+    test:  [92, 96, 103, 110, 111]
+
+features:
+  # Big artifact -> personal scratch on /nfs/data8 (keeps it off the near-full /home)
+  cache_dir: "/nfs/data8/parikh/cholect50_features"
+  encoder: "surgmotion"           # surgmotion | resnet50 | vit_b_16
+  pretrained: true                # (per-frame backbones only)
+  batch_size: 64                  # batch size for per-frame extraction (resnet/vit)
+  dim: 1024                       # encoder output dim (surgmotion vit_large=1024, vit_giant=1408, resnet50=2048, vit_b_16=768)
+
+  # SurgMotion (V-JEPA2) clip encoder — used by scripts/extract_surgmotion.py
+  surgmotion:
+    repo_path: "/nfs/data8/parikh/SurgMotion_repo"     # cloned CAIR-HKISI/SurgMotion
+    checkpoint: "/nfs/data8/parikh/models/surgmotion/SurgMotion-vitl.pt"
+    model_name: "vit_large"       # vit_large (1024-d) | vit_giant_xformers (1408-d, needs xformers)
+    resolution: 256
+    clip_frames: 64               # causal context window length (frames @ 1 fps)
+    patch_size: 16
+    tubelet_size: 2
+    uniform_power: true
+    use_rope: true
+    pool: "last_frame"            # last_frame (state at t) | mean_all (whole-clip)
+    pad_mode: "edge"              # edge (clamp to first frame) | anchor (repeat current frame)
+    batch_size: 2                 # clips per forward (raise on big-GPU partitions)
+    use_bf16: true
+
+memory:
+  type: "mean_pool"               # mean_pool | last_frame | gru
+  hidden_dim: 512                 # used only for gru memory
+
+predictor:
+  # Step 2: action conditioning is off; enable in Step 3
+  use_action: false
+  action_embed_dim: 64
+  hidden_dim: 512
+  num_layers: 2
+  dropout: 0.1
+
+readout:
+  # Heads are used from Step 4 onward; num_triplets also sizes the action
+  # embedding table used by action conditioning in Step 3.
+  num_triplets: 100
+  num_phases: 7
+
+training:
+  batch_size: 256
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  epochs: 100
+  patience: 15                    # early stopping patience (in epochs)
+  scheduler: "cosine"             # cosine | step | none
+  loss: "l2_normalized"           # l2_normalized | l2 | smooth_l1 | cosine
+  seed: 42
+  num_workers: 4
+  pin_memory: true
+  device: "cuda"
+
+logging:
+  output_dir: "outputs"
+  log_every: 50                   # log every N batches
+  eval_every: 5                   # evaluate on val every N epochs

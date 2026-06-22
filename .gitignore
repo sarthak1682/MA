@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Virtual environment (created per-machine by the SLURM job)
+venv/
+
+# User-specific dataset symlink (recreate via the command in configs/pilot.yaml)
+datasets/
+
+# Generated artifacts
+outputs/
+features/
+*.pt
+res_*.txt
