@@ -14,6 +14,7 @@ For each horizon h in {5s, 10s, 30s} and each predictor in
 {copy_last, linear, mlp, gru} we report, on the held-out test split:
 
   cos        : cosine similarity cos(ẑ_{t+h}, z_{t+h})            [higher better]
+  nmse       : MSE between L2-normalized predicted/target latents       [lower  better]
   mse        : raw L2 distance ||ẑ_{t+h} - z_{t+h}||^2 / D        [lower  better]
   cos_trans  : cosine on TRANSITION samples (triplet changes t→t+h)
   cos_static : cosine on STATIC samples (triplet unchanged)
@@ -104,33 +105,43 @@ class MetricAccumulator:
 
     sum_cos: float = 0.0
     sum_mse: float = 0.0
+    sum_nmse: float = 0.0
     n: int = 0
     sum_cos_trans: float = 0.0
     sum_mse_trans: float = 0.0
+    sum_nmse_trans: float = 0.0
     n_trans: int = 0
     sum_cos_static: float = 0.0
     sum_mse_static: float = 0.0
+    sum_nmse_static: float = 0.0
     n_static: int = 0
 
     def update(self, pred: Tensor, target: Tensor, transition: Tensor) -> None:
         # Per-sample cosine and mean-squared distance (raw features)
         cos = nn.functional.cosine_similarity(pred, target, dim=-1)        # (B,)
         mse = ((pred - target) ** 2).mean(dim=-1)                          # (B,)
+        pred_n = nn.functional.normalize(pred, dim=-1)
+        target_n = nn.functional.normalize(target, dim=-1)
+        nmse = ((pred_n - target_n) ** 2).mean(dim=-1)                     # (B,)
 
         cos_c, mse_c = cos.detach().cpu(), mse.detach().cpu()
+        nmse_c = nmse.detach().cpu()
         trans = transition.detach().cpu().bool()
 
         self.sum_cos += float(cos_c.sum())
         self.sum_mse += float(mse_c.sum())
+        self.sum_nmse += float(nmse_c.sum())
         self.n       += cos_c.numel()
 
         if trans.any():
             self.sum_cos_trans += float(cos_c[trans].sum())
             self.sum_mse_trans += float(mse_c[trans].sum())
+            self.sum_nmse_trans += float(nmse_c[trans].sum())
             self.n_trans       += int(trans.sum())
         if (~trans).any():
             self.sum_cos_static += float(cos_c[~trans].sum())
             self.sum_mse_static += float(mse_c[~trans].sum())
+            self.sum_nmse_static += float(nmse_c[~trans].sum())
             self.n_static       += int((~trans).sum())
 
     def as_dict(self) -> Dict[str, float]:
@@ -139,10 +150,13 @@ class MetricAccumulator:
         return {
             "cos":        safe(self.sum_cos, self.n),
             "mse":        safe(self.sum_mse, self.n),
+            "nmse":       safe(self.sum_nmse, self.n),
             "cos_trans":  safe(self.sum_cos_trans, self.n_trans),
             "mse_trans":  safe(self.sum_mse_trans, self.n_trans),
+            "nmse_trans": safe(self.sum_nmse_trans, self.n_trans),
             "cos_static": safe(self.sum_cos_static, self.n_static),
             "mse_static": safe(self.sum_mse_static, self.n_static),
+            "nmse_static": safe(self.sum_nmse_static, self.n_static),
             "n":          float(self.n),
             "n_trans":    float(self.n_trans),
         }
@@ -316,16 +330,23 @@ def run_predictor(
 
     # Baselines: no training, evaluate directly on test.
     if pred_type in BASELINES:
-        predictor = CopyLastPredictor() if pred_type == "copy_last" else LinearPredictor()
+        predictor = (
+            CopyLastPredictor() if pred_type == "copy_last"
+            else LinearPredictor(horizon_steps=loaders["test"].dataset.horizon)
+        )
         predict_fn = make_predict_fn(predictor, device, use_action, is_baseline=True)
         test_m = evaluate(predict_fn, loaders["test"], device)
         print(f"[{pred_type}] test cos={test_m['cos']:.4f}  mse={test_m['mse']:.4f}  "
               f"cos_trans={test_m['cos_trans']:.4f}  cos_static={test_m['cos_static']:.4f}")
         return {"predictor": pred_type, "horizon_sec": horizon_sec,
+                "encoder": cfg["features"]["encoder"], "feature_dim": feature_dim,
                 **{f"test_{k}": v for k, v in test_m.items()}}
 
     # Learned predictors: build memory + predictor, train, then test best ckpt.
-    memory = build_memory(mem_cfg["type"], input_dim=feature_dim,
+    # The GRU comparison must actually aggregate the temporal sequence with a
+    # recurrent memory. Other learned predictors use the configured ablation.
+    memory_type = "gru" if pred_type == "gru" else mem_cfg["type"]
+    memory = build_memory(memory_type, input_dim=feature_dim,
                           hidden_dim=mem_cfg.get("hidden_dim", 512))
     predictor = build_predictor(
         pred_type=pred_type,
@@ -357,6 +378,7 @@ def run_predictor(
           f"cos_trans={test_m['cos_trans']:.4f}  cos_static={test_m['cos_static']:.4f}")
 
     return {"predictor": pred_type, "horizon_sec": horizon_sec,
+            "encoder": cfg["features"]["encoder"], "feature_dim": feature_dim,
             **{f"test_{k}": v for k, v in test_m.items()}}
 
 
@@ -459,7 +481,7 @@ def main() -> None:
         print("No results produced.")
         return
 
-    # Save CSV
+    # Save raw metrics, then derive the actual baseline comparison artifacts.
     keys = sorted({k for r in results for k in r})
     csv_path = output_dir / "results.csv"
     with open(csv_path, "w", newline="") as f:
@@ -468,15 +490,19 @@ def main() -> None:
         writer.writerows(results)
     print(f"\nResults saved to {csv_path}")
 
+    from compare_results import write_comparison_artifacts
+    comparison_csv, comparison_md = write_comparison_artifacts(results, output_dir)
+    print(f"Comparison saved to {comparison_csv} and {comparison_md}")
+
     # Summary table
-    print(f"\n{'Predictor':<11}{'Horizon':>8}{'cos':>9}{'mse':>10}{'cos_trans':>11}{'cos_static':>12}")
-    print("-" * 61)
+    print(f"\n{'Predictor':<11}{'Horizon':>8}{'nMSE':>10}{'cos':>9}{'cos_trans':>11}{'cos_static':>12}")
+    print("-" * 71)
     for r in sorted(results, key=lambda x: (x["horizon_sec"], x["predictor"])):
         print(
             f"{r['predictor']:<11}"
             f"{r['horizon_sec']:>7}s"
+            f"{r.get('test_nmse', float('nan')):>10.6f}"
             f"{r.get('test_cos', float('nan')):>9.4f}"
-            f"{r.get('test_mse', float('nan')):>10.4f}"
             f"{r.get('test_cos_trans', float('nan')):>11.4f}"
             f"{r.get('test_cos_static', float('nan')):>12.4f}"
         )

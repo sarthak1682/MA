@@ -98,7 +98,8 @@ Reported test metrics (written to `outputs/results.csv`):
 
 | Metric | Meaning |
 |--------|---------|
-| `cos` | cosine similarity `cos(ẑ_{t+h}, z_{t+h})` (primary, scale-invariant) |
+| `nmse` | MSE between L2-normalized predicted and target latents (primary) |
+| `cos` | cosine similarity `cos(ẑ_{t+h}, z_{t+h})` (scale-invariant) |
 | `mse` | raw per-dim L2 distance (absolute degradation vs. horizon) |
 | `cos_trans` | cosine on **transition** samples (triplet changes `t → t+h`) |
 | `cos_static` | cosine on **static** samples (triplet unchanged) |
@@ -108,6 +109,15 @@ learned model beats copy-last *around transitions* (where copy-last is weakest).
 
 Checkpoints are saved to `outputs/<predictor>_h<N>s/best.pt` (selected by best
 validation cosine).
+
+The run also writes `outputs/comparison.csv` and `outputs/comparison.md`. These
+rank predictors independently at each horizon and report deltas against
+copy-last, including the transition-only cosine delta. Positive deltas always
+mean improvement. To regenerate them from an existing results file:
+
+```bash
+python scripts/compare_results.py --results outputs/results.csv
+```
 
 ---
 

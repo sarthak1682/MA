@@ -174,7 +174,15 @@ def main() -> None:
             feats, fids = extract_video_features(
                 encoder, vdir, frame_ext, sample_rate, batch_size, device
             )
-            torch.save({"features": feats, "frame_ids": fids}, out_path)
+            torch.save(
+                {
+                    "features": feats,
+                    "frame_ids": fids,
+                    "encoder": enc_name,
+                    "sample_rate": sample_rate,
+                },
+                out_path,
+            )
             print(f"done  {feats.shape}  →  {out_path}")
         except Exception as exc:
             print(f"ERROR: {exc}")

@@ -46,13 +46,21 @@ class CopyLastPredictor(nn.Module):
 
 
 class LinearPredictor(nn.Module):
-    """Linear extrapolation: ẑ = z_t + (z_t - z_{t-1}).
+    """Constant-velocity extrapolation to the requested future horizon.
 
-    Uses the velocity from the last two context frames.
+    Uses the velocity from the last two context frames and scales it by the
+    number of feature-timeline steps to the target:
+        ẑ_{t+h} = z_t + h (z_t - z_{t-1}).
+
+    Not scaling by ``h`` silently turns every comparison into a one-step
+    baseline, including the nominal 5 s / 10 s / 30 s experiments.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, horizon_steps: int = 1) -> None:
         super().__init__()
+        if horizon_steps < 1:
+            raise ValueError("horizon_steps must be >= 1")
+        self.horizon_steps = int(horizon_steps)
 
     def forward(
         self,
@@ -62,7 +70,7 @@ class LinearPredictor(nn.Module):
     ) -> Tensor:
         z_t   = context[:, -1]             # (B, D)
         z_tm1 = context[:, -2]             # (B, D)
-        return z_t + (z_t - z_tm1)        # (B, D)
+        return z_t + self.horizon_steps * (z_t - z_tm1)  # (B, D)
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +198,7 @@ def build_predictor(
     use_action: bool = False,
     action_embed_dim: int = 64,
     num_actions: int = 100,
+    horizon_steps: int = 1,
 ) -> nn.Module:
     """Construct a predictor by name.
 
@@ -208,7 +217,7 @@ def build_predictor(
     if pred_type == "copy_last":
         return CopyLastPredictor()
     elif pred_type == "linear":
-        return LinearPredictor()
+        return LinearPredictor(horizon_steps=horizon_steps)
     elif pred_type == "mlp":
         return MLPPredictor(
             mem_dim=mem_dim,

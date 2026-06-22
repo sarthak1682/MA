@@ -72,7 +72,21 @@ _FEATURE_CACHE: Dict[str, Dict[str, Tensor]] = {}
 def _load_feature_file(path: Path) -> Dict[str, Tensor]:
     key = str(path)
     if key not in _FEATURE_CACHE:
-        _FEATURE_CACHE[key] = torch.load(path, weights_only=True)
+        data = torch.load(path, weights_only=True)
+        if "features" not in data:
+            raise ValueError(f"Feature cache has no 'features' tensor: {path}")
+        feats = data["features"]
+        if not isinstance(feats, Tensor) or feats.ndim != 2 or feats.shape[0] == 0:
+            raise ValueError(f"Expected non-empty (T,D) features in {path}, got {getattr(feats, 'shape', None)}")
+        if not torch.isfinite(feats).all():
+            raise ValueError(f"Feature cache contains NaN/Inf values: {path}")
+        if "frame_ids" in data:
+            frame_ids = data["frame_ids"]
+            if frame_ids.ndim != 1 or len(frame_ids) != len(feats):
+                raise ValueError(f"frame_ids/features length mismatch in {path}")
+            if len(frame_ids) > 1 and not torch.all(frame_ids[1:] > frame_ids[:-1]):
+                raise ValueError(f"frame_ids must be strictly increasing in {path}")
+        _FEATURE_CACHE[key] = data
     return _FEATURE_CACHE[key]
 
 
@@ -255,15 +269,14 @@ class CholecT50FeatureDataset(Dataset):
             else:
                 frame_ids = np.arange(T_feat, dtype=np.int64)
 
-            if len(frame_ids) != T_feat:
-                # Defensive: truncate to the shorter of the two
-                m = min(len(frame_ids), T_feat)
-                feats, frame_ids = feats[:m], frame_ids[:m]
-                T_feat = m
-
             self._features[vid] = feats
             if self._feature_dim is None:
                 self._feature_dim = int(feats.shape[1])
+            elif int(feats.shape[1]) != self._feature_dim:
+                raise ValueError(
+                    f"Mixed feature dimensions: VID{vid:02d} has {feats.shape[1]}, "
+                    f"expected {self._feature_dim}. Clear or separate encoder caches."
+                )
 
             ann = load_video_annotations(labels_dir, vid, frame_ids)
             self._annotations[vid] = ann

@@ -94,14 +94,18 @@ def extract_video(encoder, frames_u8, frame_ids, clip_frames, pad_mode,
                   batch_size, device, use_bf16) -> torch.Tensor:
     n = frames_u8.shape[0]
     feats: List[torch.Tensor] = []
-    autocast = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else _nullctx()
-
     for start in range(0, n, batch_size):
         anchors = range(start, min(start + batch_size, n))
         clips = torch.stack([
             clip_to_tensor(frames_u8, build_clip_indices(t, clip_frames, n, pad_mode))
             for t in anchors
         ]).to(device, non_blocking=True)            # [B,3,F,H,W]
+        # Construct a fresh context per batch. BF16 is a CUDA extraction option;
+        # keeping CPU smoke tests in FP32 avoids a mismatched CUDA autocast.
+        autocast = (
+            torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if use_bf16 and device.type == "cuda" else _nullctx()
+        )
         with autocast:
             z = encoder.extract(clips)               # [B, D]
         feats.append(z.float().cpu())
@@ -183,7 +187,15 @@ def main() -> None:
         feats = extract_video(encoder, frames_u8, frame_ids, clip_frames, pad_mode,
                               batch_size, device, use_bf16)
         torch.save(
-            {"features": feats, "frame_ids": torch.tensor(frame_ids, dtype=torch.long)},
+            {
+                "features": feats,
+                "frame_ids": torch.tensor(frame_ids, dtype=torch.long),
+                "encoder": "surgmotion",
+                "model_name": sm.get("model_name", "vit_large"),
+                "pool": sm.get("pool", "last_frame"),
+                "clip_frames": clip_frames,
+                "sample_rate": sample_rate,
+            },
             out_path,
         )
         print(f"[VID{vid:02d}] saved {tuple(feats.shape)} -> {out_path}")
