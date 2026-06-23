@@ -18,16 +18,22 @@ Steps 3–6 (action conditioning, readout utility, rollout, RSD) come after the 
 
 ---
 
-## Setup
+## Cluster setup
 
 ```bash
-# On the cluster login node (madeira)
+# madeira is submit-only: do not run Python, pip, extraction, or training here.
+ssh parikh@madeira.dbs.ifi.lmu.de
 cd ~/MA
-python3 -m venv venv
-source venv/bin/activate
-pip install -U pip setuptools wheel
-pip install -r requirements.txt
+
+# One-time paths (large artifacts stay on /nfs/data8)
+ln -sfn /nfs/data8/jingpei/vitagent/SurgAgentGym/data/cholect50 datasets/cholect50
+mkdir -p /nfs/data8/parikh/cholect50_features
 ```
+
+The SLURM scripts activate or create their required virtual environments on a
+compute node. Never use `sudo`, never run compute on `madeira`, and never submit
+to the forbidden `all` partition. See [`execute.md`](execute.md) and
+[`cluster_instructions.md`](cluster_instructions.md).
 
 ---
 
@@ -37,7 +43,7 @@ pip install -r requirements.txt
 
 ```yaml
 data:
-  root: "/nfs/data8/jingpei/vitagent/SurgAgentGym/data/cholect50"
+  root: "datasets/cholect50"
   ...
 ```
 
@@ -46,7 +52,7 @@ Key fields:
 | Field | Meaning |
 |-------|---------|
 | `data.root` | Path to the CholecT50 dataset directory |
-| `data.sample_rate` | Subsample every Nth frame (25 → 1 fps) |
+| `data.sample_rate` | Keep every Nth stored frame (`1` here; frames are already 1 fps) |
 | `data.context_len` | Number of context frames L |
 | `data.horizons_sec` | Prediction horizons in seconds |
 | `features.encoder` | `surgmotion` (default, V-JEPA2 clip ViT) / `resnet50` / `vit_b_16` |
@@ -68,9 +74,11 @@ sbatch -p minor slurm/extract_surgmotion.sh all
 sbatch -p minor slurm/extract_features.sh all
 ```
 
-Output (either path): `<cache_dir>/VIDxx_features.pt` with keys `features` (T, D)
-and `frame_ids` (T,). SurgMotion encodes a 64-frame causal clip per timestamp at
-1 fps and pools to one latent `z_t`; the prior 63 frames are temporal context.
+Output (either path): `<cache_dir>/VIDxx_features.pt` with `features` (T, D),
+`frame_ids` (T,), and encoder provenance metadata. SurgMotion encodes a 64-frame
+causal clip per timestamp at 1 fps and pools to one latent `z_t`; the prior 63
+frames are temporal context. Legacy caches containing only `features` and
+`frame_ids` remain supported.
 
 ---
 
@@ -82,17 +90,21 @@ latent `z_{t+h}`. No downstream readout heads are trained here — that is Step 
 so the core question stays unconfounded.
 
 ```bash
-# Run all predictors × all horizons
-python scripts/train.py --config configs/pilot.yaml
+# On madeira: run all predictors × all horizons on a compute node
+cd ~/MA
+sbatch -p major --qos=major_student --time=24:00:00 slurm/train.sh
 
-# Single predictor + horizon
-python scripts/train.py --predictor mlp --horizon 10
+# Smaller smoke run
+PREDICTOR=mlp HORIZON=10 \
+  sbatch -p major --qos=major_student --time=04:00:00 slurm/train.sh
 
-# Via SLURM
-sbatch slurm/train.sh
-# Or with env vars:
-PREDICTOR=mlp HORIZON=10 sbatch slurm/train.sh
+# Monitor
+tail -f ~/MA/res_train.txt
 ```
+
+Before constructing windows, the loader validates every cached feature file:
+features must be finite and two-dimensional, `frame_ids` must be aligned and
+strictly increasing, and all videos must use the same feature dimension.
 
 Reported test metrics (written to `outputs/results.csv`):
 
@@ -116,8 +128,14 @@ copy-last, including the transition-only cosine delta. Positive deltas always
 mean improvement. To regenerate them from an existing results file:
 
 ```bash
+# Run on an allocated compute node, not directly on madeira.
 python scripts/compare_results.py --results outputs/results.csv
 ```
+
+The linear baseline uses constant-velocity extrapolation scaled to the complete
+future horizon, `z_t + h(z_t - z_{t-1})`. The GRU comparison uses recurrent
+temporal memory over the context window; the MLP uses the configured pooled
+memory.
 
 ---
 
@@ -137,12 +155,15 @@ MA/
 ├── scripts/
 │   ├── extract_surgmotion.py — Step 1 (default): SurgMotion clip feature extraction
 │   ├── extract_features.py — Step 1 (baseline): per-frame feature extraction
-│   └── train.py            — Step 2: training + evaluation
+│   ├── train.py            — Step 2: training + evaluation
+│   └── compare_results.py  — rankings and deltas against copy-last
 ├── slurm/
 │   ├── setup_surgmotion.sh   — one-time: venv + download gated weights
 │   ├── extract_surgmotion.sh
 │   ├── extract_features.sh
 │   └── train.sh
+├── tests/
+│   └── test_comparison.py  — comparison, metric, and linear-baseline tests
 └── requirements.txt
 ```
 
@@ -204,4 +225,7 @@ in `data/cholect50.py` needs updating.
 > Can future surgical latent states be predicted **better than copy-last** or linear extrapolation,  
 > especially at longer horizons and around action/phase transitions?
 
-The main metric is normalised latent MSE. Secondary metrics: cosine similarity, future triplet mAP (from a lightweight readout head).
+The primary metric is normalized latent MSE. Secondary metrics are overall
+cosine similarity and cosine similarity on transition/static subsets. Future
+triplet and phase readouts belong to Step 4 and are intentionally not trained in
+this pilot stage.
